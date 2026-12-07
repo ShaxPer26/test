@@ -589,18 +589,22 @@
 
       try {
         await fbDb.runTransaction(async tx => {
+          // 1) ALL READS FIRST (Firestore transaction requirement)
           const newNameRef = fbDb.collection('usernames').doc(newLower);
+          const lbRef = fbDb.collection('leaderboard').doc(user.uid);
+          const oldNameRef = (oldLower && oldLower !== newLower) ? fbDb.collection('usernames').doc(oldLower) : null;
+
           const newNameSnap = await tx.get(newNameRef);
+          const lbSnap = await tx.get(lbRef);
+          const oldSnap = oldNameRef ? await tx.get(oldNameRef) : null;
+
           if (newNameSnap.exists && newNameSnap.data().uid !== user.uid) {
             throw new Error('TAKEN');
           }
 
-          if (oldLower && oldLower !== newLower) {
-            const oldNameRef = fbDb.collection('usernames').doc(oldLower);
-            const oldSnap = await tx.get(oldNameRef);
-            if (oldSnap.exists && oldSnap.data().uid === user.uid) {
-              tx.delete(oldNameRef);
-            }
+          // 2) ALL WRITES AFTER READS
+          if (oldNameRef && oldSnap && oldSnap.exists && oldSnap.data().uid === user.uid) {
+            tx.delete(oldNameRef);
           }
 
           tx.set(newNameRef, { uid: user.uid, username: clean });
@@ -618,8 +622,6 @@
             updatedAt: now
           }, { merge: true });
 
-          const lbRef = fbDb.collection('leaderboard').doc(user.uid);
-          const lbSnap = await tx.get(lbRef);
           const bannedVal = lbSnap.exists ? !!lbSnap.data().banned : false;
           tx.set(lbRef, {
             uid: user.uid,
