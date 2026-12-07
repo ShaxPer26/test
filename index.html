@@ -264,6 +264,8 @@
         usernameLower: '',
         banned: false,
         isAdmin: false,
+        isFounder: false,
+        founderUid: '',
         adminUids: [],
         guestMode: hasGuestDismissed()
       },
@@ -451,6 +453,8 @@
         state.auth.usernameLower = '';
         state.auth.banned = false;
         state.auth.isAdmin = false;
+        state.auth.isFounder = false;
+        state.auth.founderUid = '';
         state.auth.adminUids = [];
         state.auth.guestMode = true;
         setGuestDismissed(true);
@@ -472,22 +476,34 @@
         await fbDb.runTransaction(async tx => {
           const snap = await tx.get(adminRef);
           if (!snap.exists) {
-            tx.set(adminRef, { adminUids: [uid], createdAt: firebase.firestore.FieldValue.serverTimestamp() });
+            tx.set(adminRef, { founderUid: uid, adminUids: [uid], createdAt: firebase.firestore.FieldValue.serverTimestamp() });
+            state.auth.founderUid = uid;
             state.auth.adminUids = [uid];
             state.auth.isAdmin = true;
+            state.auth.isFounder = true;
           } else {
-            const list = Array.isArray(snap.data().adminUids) ? snap.data().adminUids : [];
+            const d = snap.data() || {};
+            const list = Array.isArray(d.adminUids) ? d.adminUids : [];
+            const founder = d.founderUid || list[0] || '';
+            if (!d.founderUid && founder === uid) {
+              tx.update(adminRef, { founderUid: uid });
+            }
+            state.auth.founderUid = founder;
             state.auth.adminUids = list;
             state.auth.isAdmin = list.includes(uid);
+            state.auth.isFounder = founder === uid;
           }
         });
       } catch (e) {
-        // Fallback read
         try {
           const snap = await adminRef.get();
-          const list = snap.exists && Array.isArray(snap.data().adminUids) ? snap.data().adminUids : [];
+          const d = snap.exists ? (snap.data() || {}) : {};
+          const list = Array.isArray(d.adminUids) ? d.adminUids : [];
+          const founder = d.founderUid || list[0] || '';
+          state.auth.founderUid = founder;
           state.auth.adminUids = list;
           state.auth.isAdmin = list.includes(uid);
+          state.auth.isFounder = founder === uid;
         } catch (e2) {}
       }
     }
@@ -686,9 +702,13 @@
           fbDb.collection('meta').doc('admins').get(),
           fbDb.collection('leaderboard').get()
         ]);
-        const adminUids = adminSnap.exists && Array.isArray(adminSnap.data().adminUids) ? adminSnap.data().adminUids : [];
+        const adData = adminSnap.exists ? (adminSnap.data() || {}) : {};
+        const adminUids = Array.isArray(adData.adminUids) ? adData.adminUids : [];
+        const founderUid = adData.founderUid || adminUids[0] || '';
+        state.auth.founderUid = founderUid;
         state.auth.adminUids = adminUids;
         state.auth.isAdmin = adminUids.includes(state.auth.user.uid);
+        state.auth.isFounder = founderUid === state.auth.user.uid;
 
         const users = [];
         lbSnap.forEach(doc => {
@@ -700,10 +720,11 @@
             correctCount: Number(d.correctCount || 0),
             accuracy: Number(d.accuracy || 0),
             banned: !!d.banned,
+            isFounder: doc.id === founderUid,
             isAdmin: adminUids.includes(doc.id)
           });
         });
-        users.sort((a, b) => Number(b.isAdmin) - Number(a.isAdmin) || Number(b.banned) - Number(a.banned) || b.solvedCount - a.solvedCount);
+        users.sort((a, b) => Number(b.isFounder) - Number(a.isFounder) || Number(b.isAdmin) - Number(a.isAdmin) || Number(b.banned) - Number(a.banned) || b.solvedCount - a.solvedCount);
         state.admin.users = users;
       } catch (e) {
         showToast('Yönetici verileri alınamadı.', 'error');
@@ -719,6 +740,14 @@
         showToast('Kendini engelleyemezsin.', 'error');
         return;
       }
+      if (targetUid === state.auth.founderUid && nextBan) {
+        showToast('Kurucu Admin engellenemez.', 'error');
+        return;
+      }
+      if (state.auth.adminUids.includes(targetUid) && !state.auth.isFounder && nextBan) {
+        showToast('Adminler birbirini engelleyemez.', 'error');
+        return;
+      }
       try {
         await fbDb.collection('leaderboard').doc(targetUid).update({ banned: nextBan });
         showToast(nextBan ? 'Kullanıcı engellendi ve sıralamadan gizlendi.' : 'Kullanıcının engeli kaldırıldı.', 'success');
@@ -730,39 +759,82 @@
 
     async function adminToggleRole(targetUid, makeAdmin) {
       if (!fbDb || !state.auth.isAdmin) return;
+      if (!state.auth.isFounder) {
+        showToast('Admin yetkisi sadece Kurucu Admin tarafından yönetilebilir.', 'error');
+        return;
+      }
+      if (targetUid === state.auth.founderUid && !makeAdmin) {
+        showToast('Kurucu Admin kendi yetkisini doğrudan kaldıramaz; önce kuruculuğu başka bir admine devret.', 'error');
+        return;
+      }
       const adminRef = fbDb.collection('meta').doc('admins');
       try {
         await fbDb.runTransaction(async tx => {
           const snap = await tx.get(adminRef);
-          const current = snap.exists && Array.isArray(snap.data().adminUids) ? snap.data().adminUids.slice() : [];
-          if (!current.includes(state.auth.user.uid)) throw new Error('NOT_ADMIN');
+          const d = snap.exists ? (snap.data() || {}) : {};
+          const current = Array.isArray(d.adminUids) ? d.adminUids.slice() : [];
+          const founder = d.founderUid || current[0] || '';
+          if (founder !== state.auth.user.uid) throw new Error('NOT_FOUNDER');
 
           let nextList;
           if (makeAdmin) {
             nextList = current.includes(targetUid) ? current : [...current, targetUid];
           } else {
+            if (targetUid === founder) throw new Error('IS_FOUNDER');
             nextList = current.filter(id => id !== targetUid);
             if (nextList.length < 1) throw new Error('LAST_ADMIN');
           }
-          tx.update(adminRef, { adminUids: nextList });
+          tx.update(adminRef, { founderUid: founder, adminUids: nextList });
           state.auth.adminUids = nextList;
           state.auth.isAdmin = nextList.includes(state.auth.user.uid);
         });
 
         showToast(makeAdmin ? 'Kullanıcıya admin yetkisi verildi.' : 'Admin yetkisi kaldırıldı.', 'success');
-        if (!state.auth.isAdmin) {
-          state.view = 'setup';
-          render();
-        } else {
-          await fetchAdminData();
-        }
+        await fetchAdminData();
       } catch (e) {
         if (e && e.message === 'LAST_ADMIN') {
-          showToast('Sistemde her zaman en az 1 admin kalmalıdır! Önce başka birini admin yap.', 'error');
+          showToast('Sistemde her zaman en az 1 admin kalmalıdır!', 'error');
         } else {
-          showToast('Admin yetkisi güncellenemedi: ' + (e.message || 'Hata'), 'error');
+          showToast('Admin yetkisi güncellenemedi: ' + (e.message || 'Yetki hatası'), 'error');
         }
       }
+    }
+
+    async function transferFounder(targetUid, targetUsername) {
+      if (!fbDb || !state.auth.isFounder) return;
+      openModal(`
+        <h3 class="font-bold text-base mb-1.5 text-amber-600">Kuruculuğu Devret</h3>
+        <p class="text-sm text-slate-600 dark:text-slate-300 mb-4"><strong>@${escapeHtml(targetUsername)}</strong> yeni <strong>Kurucu Admin</strong> olacak, sen ise normal Admin olarak kalacaksın. Emin misin?</p>
+        <div class="flex justify-end gap-2">
+          <button type="button" id="m-cancel" class="px-4 py-2 rounded-xl text-sm font-semibold border border-slate-200 dark:border-slate-700">Vazgeç</button>
+          <button type="button" id="m-confirm" class="px-4 py-2 rounded-xl text-sm font-bold bg-amber-600 text-white">Evet, Devret</button>
+        </div>
+      `);
+      document.getElementById('m-cancel').addEventListener('click', closeModal);
+      document.getElementById('m-confirm').addEventListener('click', async () => {
+        closeModal();
+        const adminRef = fbDb.collection('meta').doc('admins');
+        try {
+          await fbDb.runTransaction(async tx => {
+            const snap = await tx.get(adminRef);
+            const d = snap.exists ? (snap.data() || {}) : {};
+            const current = Array.isArray(d.adminUids) ? d.adminUids.slice() : [];
+            const founder = d.founderUid || current[0] || '';
+            if (founder !== state.auth.user.uid) throw new Error('NOT_FOUNDER');
+            const nextList = current.includes(targetUid) ? current : [...current, targetUid];
+            // Put new founder first in adminUids as well
+            const ordered = [targetUid, ...nextList.filter(id => id !== targetUid)];
+            tx.update(adminRef, { founderUid: targetUid, adminUids: ordered });
+            state.auth.founderUid = targetUid;
+            state.auth.adminUids = ordered;
+            state.auth.isFounder = false;
+          });
+          showToast('Kurucu Admin yetkisi @' + targetUsername + ' kullanıcısına devredildi.', 'success');
+          await fetchAdminData();
+        } catch (e) {
+          showToast('Devretme başarısız: ' + (e.message || 'Hata'), 'error');
+        }
+      });
     }
 
     function openUsernameModal(isMandatory) {
@@ -830,7 +902,7 @@
             <div>
               <div class="font-bold text-base flex items-center gap-1.5">
                 @${escapeHtml(state.auth.username || 'isimsiz')}
-                ${state.auth.isAdmin ? '<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-indigo-100 text-indigo-700 dark:bg-indigo-900/50 dark:text-indigo-300">ADMIN</span>' : ''}
+                ${state.auth.isFounder ? '<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">KURUCU</span>' : state.auth.isAdmin ? '<span class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-indigo-100 text-indigo-700 dark:bg-indigo-900/50 dark:text-indigo-300">ADMIN</span>' : ''}
               </div>
               <div class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">${m.solvedCount} çözüldü • ${m.correctCount} doğru (%${m.accuracy})</div>
             </div>
@@ -1885,14 +1957,14 @@
 
       const rows = filtered.map(u => {
         const isMe = u.uid === state.auth.user.uid;
-        const canRemoveAdmin = u.isAdmin && adminCount > 1;
+        const canBan = !isMe && !u.isFounder && (!u.isAdmin || state.auth.isFounder);
         return `
           <div class="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-1.5">
                 <span class="font-bold text-sm">@${escapeHtml(u.username)}</span>
                 ${isMe ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-teal-100 text-teal-800 dark:bg-teal-900/40 dark:text-teal-300">SEN</span>' : ''}
-                ${u.isAdmin ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-100 text-indigo-800 dark:bg-indigo-900/40 dark:text-indigo-300">ADMIN</span>' : ''}
+                ${u.isFounder ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-900/50 dark:text-amber-300">KURUCU</span>' : u.isAdmin ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-100 text-indigo-800 dark:bg-indigo-900/40 dark:text-indigo-300">ADMIN</span>' : ''}
                 ${u.banned ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300">ENGELLİ</span>' : ''}
               </div>
               <div class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
@@ -1901,7 +1973,7 @@
             </div>
 
             <div class="flex flex-wrap items-center gap-2 shrink-0">
-              ${!isMe ? `
+              ${canBan ? `
                 <button type="button" data-ban-uid="${u.uid}" data-ban-next="${u.banned ? '0' : '1'}" class="admin-ban-btn px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
                   u.banned
                     ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
@@ -1911,15 +1983,20 @@
                 </button>
               ` : ''}
 
-              ${u.isAdmin ? `
-                <button type="button" data-role-uid="${u.uid}" data-role-next="0" ${!canRemoveAdmin ? 'disabled title="Sistemde en az 1 admin kalmalıdır"' : ''} class="admin-role-btn px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed">
-                  ${isMe ? 'Adminliği Bırak' : 'Adminliği Al'}
-                </button>
-              ` : `
-                <button type="button" data-role-uid="${u.uid}" data-role-next="1" class="admin-role-btn px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white">
-                  Admin Yap
-                </button>
-              `}
+              ${state.auth.isFounder && !isMe ? (
+                u.isAdmin ? `
+                  <button type="button" data-transfer-uid="${u.uid}" data-transfer-name="${escapeHtml(u.username)}" class="admin-transfer-btn px-3 py-1.5 rounded-lg text-xs font-bold bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 hover:bg-amber-100">
+                    Kuruculuğu Devret
+                  </button>
+                  <button type="button" data-role-uid="${u.uid}" data-role-next="0" class="admin-role-btn px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800">
+                    Adminliği Al
+                  </button>
+                ` : `
+                  <button type="button" data-role-uid="${u.uid}" data-role-next="1" class="admin-role-btn px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white">
+                    Admin Yap
+                  </button>
+                `
+              ) : ''}
             </div>
           </div>
         `;
@@ -1944,7 +2021,7 @@
 
           <div class="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
             <i data-lucide="shield-alert" class="w-4 h-4 shrink-0 mt-0.5 text-amber-600"></i>
-            <span><strong>Admin Koruması:</strong> Sistemde her zaman en az 1 admin bulunması zorunludur. Kendi adminliğini bırakmak istersen önce başka bir kullanıcıya <strong>Admin Yap</strong> yetkisi vermelisin.</span>
+            <span><strong>Kurucu Admin Koruması:</strong> Kurucu Admin hiçbir yönetici tarafından engellenemez veya yetkisi alınamaz; diğer adminler de birbirini engelleyemez. Admin ekleme/çıkarma ve kuruculuk devri yalnızca <strong>Kurucu Admin</strong> tarafından yapılır.</span>
           </div>
 
           <div class="flex flex-col sm:flex-row gap-2.5">
@@ -2321,6 +2398,9 @@
         });
         document.querySelectorAll('.admin-role-btn').forEach(btn => {
           btn.addEventListener('click', () => adminToggleRole(btn.dataset.roleUid, btn.dataset.roleNext === '1'));
+        });
+        document.querySelectorAll('.admin-transfer-btn').forEach(btn => {
+          btn.addEventListener('click', () => transferFounder(btn.dataset.transferUid, btn.dataset.transferName));
         });
       }
     }
